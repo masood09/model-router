@@ -12,18 +12,10 @@ and the router serialises switches so in-flight requests are never interrupted.
 
 ## Layout
 
-```
-cmd/model-router/      entry point: flags, signal handling
-internal/config/       JSON config schema, defaults, validation
-internal/backend/      backend lifecycle drivers (systemd, command, static) and readiness probe
-internal/scheduler/    per-group switching queue
-internal/proxy/        HTTP routing, field injection, streaming relay, /v1/models
-internal/auth/         bearer-token checks
-internal/metrics/      Prometheus text-format metrics
-internal/server/       wires config into a running server; integration tests live here
-nix/module.nix         generic NixOS module
-examples/              example configuration
-```
+- Integration tests live in `internal/server`, which wires the config into a
+  running server.
+- `nix/module.nix` is a generic NixOS module: nothing in it is specific to one
+  deployment.
 
 ## Commands
 
