@@ -75,7 +75,10 @@ Types: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, `ci`, `chore`
 
 ### Issue tracker
 
-Issues are tracked in GitHub Issues for this repo, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
+Issues are GitHub Issues, managed with `gh`; commands are in
+`docs/agents/issue-tracker.md`. When an issue has a parent (a sub-issue, a
+`Part of #n` line or a **Parent** section), read the parent before starting:
+its decisions bind the child.
 
 ### Triage labels
 
