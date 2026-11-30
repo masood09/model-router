@@ -46,7 +46,10 @@ docker build -t model-router .       # container image
   no real hostnames, domains, IP addresses (other than loopback and documentation
   ranges such as `192.0.2.0/24`), usernames, home paths, or personal details in
   code, docs, examples, tests or commit messages. Use `example.org`, `127.0.0.1`
-  and placeholder unit names such as `llm-backend.service`.
+  and placeholder unit names such as `llm-backend.service`. A test in
+  `internal/repocheck` enforces the patterns on tracked files. To also check a
+  private banned-word list, set `MODEL_ROUTER_BANNED_WORDS_FILE` to it and opt
+  in to the pre-commit hook with `git config core.hooksPath .githooks`.
 - **Configurable, not hard-coded.** Ports, paths, unit names, model names,
   timeouts and limits come from the config file. Defaults must be safe
   (loopback listen address, bounded body sizes, finite timeouts).
@@ -67,9 +70,8 @@ docker build -t model-router .       # container image
 
 - Run `scripts/check.sh` before declaring a change done, and report failures
   with their output.
-- This repository is public. Before committing, check the diff for anything
-  environment-specific (hostnames, domains, non-documentation IPs, usernames,
-  home paths); see the rules above.
+- Commit messages are not scanned: keep them free of environment-specific
+  details too.
 
 ## Commit style
 
