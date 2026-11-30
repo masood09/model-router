@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/masood09/model-router/internal/backend"
 	"github.com/masood09/model-router/internal/config"
 )
 
@@ -427,46 +426,6 @@ func TestEndToEndHoldBlocksSwitching(t *testing.T) {
 	}
 	if got := e.chat(t, "m-small")["variant"]; got != "small" {
 		t.Fatalf("after release variant %v", got)
-	}
-}
-
-// The adapter reaches the driver only through the backend's own methods.
-func TestLifecycleForwardsToBackend(t *testing.T) {
-	b, err := backend.New("remote", config.Backend{
-		Upstream:  "http://127.0.0.1:1",
-		Driver:    config.Driver{Kind: config.DriverStatic},
-		Readiness: config.Readiness{Path: "/", ExpectStatus: 200, Interval: config.Duration(time.Millisecond), Timeout: config.Duration(time.Second), RequestTimeout: config.Duration(time.Second)},
-	}, backend.NewProbeClient(http.DefaultTransport))
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	l := lifecycle{b}
-	ctx := context.Background()
-	if err := l.Activate(ctx, "anything"); err != nil {
-		t.Fatalf("Activate: %v", err)
-	}
-	if v, err := l.Current(); v != "" || err != nil {
-		t.Fatalf("Current = %q, %v; want \"\", nil", v, err)
-	}
-	if running, known := l.Running(ctx); running || known {
-		t.Fatalf("Running = %v, %v; want false, false", running, known)
-	}
-	if err := l.Deactivate(ctx); err != nil {
-		t.Fatalf("Deactivate: %v", err)
-	}
-}
-
-func TestLifecycleForwardsHeld(t *testing.T) {
-	marker := filepath.Join(t.TempDir(), "held")
-	l := lifecycle{&backend.Backend{HoldFile: marker}}
-	if l.Held() {
-		t.Fatal("held without a marker")
-	}
-	if err := os.WriteFile(marker, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if !l.Held() {
-		t.Fatal("marker not forwarded")
 	}
 }
 

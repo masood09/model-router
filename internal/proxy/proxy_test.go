@@ -84,8 +84,7 @@ func (u *upstream) last(t *testing.T) recorded {
 func (u *upstream) count() int { u.mu.Lock(); defer u.mu.Unlock(); return len(u.reqs) }
 
 // lifecycle is a fake scheduler.Lifecycle. Running reports running and known
-// as they are set (scheduler.Runner); with known false the running state is
-// unknown, as if it did not implement Runner.
+// as they are set; with known false the running state is unknown.
 type lifecycle struct {
 	mu          sync.Mutex
 	current     string
@@ -98,6 +97,7 @@ type lifecycle struct {
 	// loadingUntil models a variant that is still loading after a restart
 	// behind the router's back: Ready stays false until then.
 	loadingUntil time.Time
+	held         bool
 }
 
 func (l *lifecycle) Activate(ctx context.Context, v string) error {
@@ -136,6 +136,7 @@ func (l *lifecycle) Ready(context.Context) bool {
 	defer l.mu.Unlock()
 	return l.up && !time.Now().Before(l.loadingUntil)
 }
+func (l *lifecycle) Held() bool { l.mu.Lock(); defer l.mu.Unlock(); return l.held }
 func (l *lifecycle) Running(context.Context) (bool, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -198,7 +199,7 @@ func newHarness(t testing.TB, extraConfig string, opts ...func(*Options)) *harne
 	b := &backend.Backend{Name: "llm", Group: "gpu0", Upstream: u}
 	life := &lifecycle{current: "large", up: true}
 	g := scheduler.New(scheduler.Options{Name: "gpu0", MaxWaiters: 100, MaxWait: 2 * time.Second, Refresh: time.Hour,
-		Backends: map[string]scheduler.Lifecycle{"llm": life}, Logger: quiet()})
+		Members: map[string]scheduler.Member{"llm": {Lifecycle: life}}, Logger: quiet()})
 	g.Detect(context.Background())
 	o := Options{
 		Config: cfg, Backends: map[string]*backend.Backend{"llm": b},
@@ -629,10 +630,10 @@ func TestRefusedConnectionToLoadingBackendWaitsWithoutRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, _ := url.Parse(up.srv.URL)
-	// The process is up (scheduler.Runner), so a variant still loading is waited for.
+	// The process is running, so a variant still loading is waited for.
 	life := &lifecycle{current: "large", up: true, running: true, known: true}
 	g := scheduler.New(scheduler.Options{Name: "gpu0", MaxWaiters: 10, MaxWait: 2 * time.Second, Refresh: time.Hour,
-		Backends: map[string]scheduler.Lifecycle{"llm": life}, Logger: quiet()})
+		Members: map[string]scheduler.Member{"llm": {Lifecycle: life}}, Logger: quiet()})
 	g.Detect(context.Background()) // ready now: adopted as active and ready
 	tr := &refuseOnce{next: http.DefaultTransport}
 	r := New(Options{Config: cfg, Backends: map[string]*backend.Backend{"llm": {Name: "llm", Group: "gpu0", Upstream: u}},
