@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -84,7 +83,9 @@ func (u *upstream) last(t *testing.T) recorded {
 
 func (u *upstream) count() int { u.mu.Lock(); defer u.mu.Unlock(); return len(u.reqs) }
 
-// lifecycle is a fake scheduler.Lifecycle.
+// lifecycle is a fake scheduler.Lifecycle. Running reports running and known
+// as they are set (scheduler.Runner); with known false the running state is
+// unknown, as if it did not implement Runner.
 type lifecycle struct {
 	mu          sync.Mutex
 	current     string
@@ -92,6 +93,11 @@ type lifecycle struct {
 	activations []string
 	fail        error
 	delay       time.Duration
+
+	running, known bool
+	// loadingUntil models a variant that is still loading after a restart
+	// behind the router's back: Ready stays false until then.
+	loadingUntil time.Time
 }
 
 func (l *lifecycle) Activate(ctx context.Context, v string) error {
@@ -108,12 +114,40 @@ func (l *lifecycle) Activate(ctx context.Context, v string) error {
 	if l.fail != nil {
 		return l.fail
 	}
-	l.current, l.up = v, true
+	l.current, l.up, l.running = v, true, true
+	l.loadingUntil = time.Time{} // a restart reloads the variant
 	return nil
 }
 func (l *lifecycle) Deactivate(context.Context) error { return nil }
-func (l *lifecycle) WaitReady(context.Context) error  { return nil }
-func (l *lifecycle) Ready(context.Context) bool       { l.mu.Lock(); defer l.mu.Unlock(); return l.up }
+
+// WaitReady returns once the variant has finished loading.
+func (l *lifecycle) WaitReady(ctx context.Context) error {
+	for !l.Ready(ctx) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	return nil
+}
+func (l *lifecycle) Ready(context.Context) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.up && !time.Now().Before(l.loadingUntil)
+}
+func (l *lifecycle) Running(context.Context) (bool, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.running, l.known
+}
+
+// loadFor makes the variant take d to finish loading, starting now.
+func (l *lifecycle) loadFor(d time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.loadingUntil = time.Now().Add(d)
+}
 func (l *lifecycle) Current() (string, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -588,29 +622,6 @@ func TestRefusedConnectionIsRetriedAfterWaiting(t *testing.T) {
 	}
 }
 
-// loadingLifecycle is a backend whose process is up (scheduler.Runner) but
-// whose model only becomes ready after a delay, like one a deploy just
-// restarted.
-type loadingLifecycle struct {
-	*lifecycle
-	readyAt atomic.Int64 // unix nanoseconds
-}
-
-func (l *loadingLifecycle) Ready(context.Context) bool {
-	return time.Now().UnixNano() > l.readyAt.Load()
-}
-func (l *loadingLifecycle) WaitReady(ctx context.Context) error {
-	for !l.Ready(ctx) {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
-	return nil
-}
-func (l *loadingLifecycle) Running(context.Context) (bool, bool) { return true, true }
-
 func TestRefusedConnectionToLoadingBackendWaitsWithoutRestart(t *testing.T) {
 	up := newUpstream(t)
 	cfg, err := config.Parse([]byte(baseConfig(up.srv.URL, "")))
@@ -618,7 +629,8 @@ func TestRefusedConnectionToLoadingBackendWaitsWithoutRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, _ := url.Parse(up.srv.URL)
-	life := &loadingLifecycle{lifecycle: &lifecycle{current: "large", up: true}}
+	// The process is up (scheduler.Runner), so a variant still loading is waited for.
+	life := &lifecycle{current: "large", up: true, running: true, known: true}
 	g := scheduler.New(scheduler.Options{Name: "gpu0", MaxWaiters: 10, MaxWait: 2 * time.Second, Refresh: time.Hour,
 		Backends: map[string]scheduler.Lifecycle{"llm": life}, Logger: quiet()})
 	g.Detect(context.Background()) // ready now: adopted as active and ready
@@ -630,7 +642,7 @@ func TestRefusedConnectionToLoadingBackendWaitsWithoutRestart(t *testing.T) {
 
 	// The backend restarts behind the router's back: it refuses one
 	// connection and then needs a moment to load.
-	life.readyAt.Store(time.Now().Add(150 * time.Millisecond).UnixNano())
+	life.loadFor(150 * time.Millisecond)
 	start := time.Now()
 	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"big"}`))
 	if err != nil {

@@ -11,7 +11,9 @@ import (
 	"time"
 )
 
-// fake is a controllable Lifecycle.
+// fake is a controllable Lifecycle. The zero value of every optional field
+// behaves as if the optional interface were absent: running state unknown, no
+// startup grace, not held.
 type fake struct {
 	mu          sync.Mutex
 	current     string
@@ -20,6 +22,15 @@ type fake struct {
 	deacts      int
 	activateErr error
 	gate        chan struct{} // if non-nil, Activate blocks until closed or a value is sent
+
+	// Running state (Runner). When known is false the scheduler treats the
+	// state as unknown; when known is true, Ready also needs running.
+	running, known bool
+	// loadingUntil models a variant that is still loading: Ready stays false
+	// until then. Activate clears it, as a restart reloads the variant.
+	loadingUntil time.Time
+	grace        time.Duration // StartupGrace
+	held         atomic.Bool   // Held; may be flipped while a test runs
 }
 
 func (f *fake) Activate(ctx context.Context, v string) error {
@@ -37,7 +48,8 @@ func (f *fake) Activate(ctx context.Context, v string) error {
 		f.up = false
 		return f.activateErr
 	}
-	f.current, f.up = v, true
+	f.current, f.up, f.running = v, true, true
+	f.loadingUntil = time.Time{}
 	return nil
 }
 
@@ -45,27 +57,79 @@ func (f *fake) Deactivate(context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deacts++
-	f.up = false
+	f.up, f.running = false, false
 	return nil
 }
 
-func (f *fake) WaitReady(context.Context) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if !f.up {
-		return errors.New("not ready")
+// runningLocked reports whether the backend is running, as far as the fake
+// knows. f.mu must be held.
+func (f *fake) runningLocked() bool { return f.up && (!f.known || f.running) }
+
+func (f *fake) readyLocked() bool { return f.runningLocked() && !time.Now().Before(f.loadingUntil) }
+
+// WaitReady returns at once when the backend is ready or not running, and polls
+// while it is running but the variant is still loading.
+func (f *fake) WaitReady(ctx context.Context) error {
+	for {
+		f.mu.Lock()
+		ready, running := f.readyLocked(), f.runningLocked()
+		f.mu.Unlock()
+		if ready {
+			return nil
+		}
+		if !running {
+			return errors.New("not ready")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
-	return nil
 }
 
-func (f *fake) Ready(context.Context) bool { f.mu.Lock(); defer f.mu.Unlock(); return f.up }
+func (f *fake) Ready(context.Context) bool { f.mu.Lock(); defer f.mu.Unlock(); return f.readyLocked() }
 
 func (f *fake) Current() (string, error) { f.mu.Lock(); defer f.mu.Unlock(); return f.current, nil }
+
+func (f *fake) Running(context.Context) (bool, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.running, f.known
+}
+
+func (f *fake) StartupGrace() time.Duration { return f.grace }
+
+func (f *fake) Held() bool { return f.held.Load() }
+
+func (f *fake) setReady(ready bool) { f.mu.Lock(); defer f.mu.Unlock(); f.up = ready }
+
+func (f *fake) setRunning(running bool) { f.mu.Lock(); defer f.mu.Unlock(); f.running = running }
+
+// loadFor makes the variant take d to finish loading, starting now.
+func (f *fake) loadFor(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.loadingUntil = time.Now().Add(d)
+}
 
 func (f *fake) acts() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.activations...)
+}
+
+// newRunning returns a backend that is running and ready on variant large.
+func newRunning() *fake { return &fake{current: "large", up: true, running: true, known: true} }
+
+// stuck returns a backend that is up but never becomes ready on its own, like
+// an inference server whose engine has stopped and that only reloads it when
+// a request arrives. Only a restart (Activate) brings it back.
+func stuck(grace time.Duration) *fake {
+	f := newRunning()
+	f.grace = grace
+	f.loadingUntil = time.Now().Add(time.Hour)
+	return f
 }
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -98,16 +162,8 @@ func TestDetectAndFastPath(t *testing.T) {
 	}
 }
 
-// heldFake is a fake that another process can park.
-type heldFake struct {
-	*fake
-	held atomic.Bool
-}
-
-func (h *heldFake) Held() bool { return h.held.Load() }
-
 func TestHeldBackendIsNeverStarted(t *testing.T) {
-	a := &heldFake{fake: &fake{current: "large", up: true}}
+	a := &fake{current: "large", up: true}
 	g := newGroup(map[string]Lifecycle{"a": a}, time.Second)
 	g.Detect(context.Background())
 	a.held.Store(true)
@@ -138,7 +194,7 @@ func TestHeldBackendIsNeverStarted(t *testing.T) {
 // A hold that appears while requests wait behind an in-flight one turns them
 // away when the switch would run, instead of starting the backend.
 func TestHoldAppearingWhileQueuedRefusesTheSwitch(t *testing.T) {
-	a := &heldFake{fake: &fake{current: "large", up: true}}
+	a := &fake{current: "large", up: true}
 	g := newGroup(map[string]Lifecycle{"a": a}, 5*time.Second)
 	g.Detect(context.Background())
 
@@ -397,16 +453,12 @@ func TestRefreshTracksReadiness(t *testing.T) {
 	a := &fake{current: "large", up: true}
 	g := newGroup(map[string]Lifecycle{"a": a}, time.Second)
 	g.Detect(context.Background())
-	a.mu.Lock()
-	a.up = false
-	a.mu.Unlock()
+	a.setReady(false)
 	g.refreshOnce(context.Background())
 	if g.State().Ready {
 		t.Fatal("refresh did not notice the backend went down")
 	}
-	a.mu.Lock()
-	a.up = true
-	a.mu.Unlock()
+	a.setReady(true)
 	g.refreshOnce(context.Background())
 	if !g.State().Ready {
 		t.Fatal("refresh did not notice the backend came back")
@@ -472,58 +524,27 @@ func TestKeyString(t *testing.T) {
 	}
 }
 
-// starting is a fake whose process is up (Running) but whose model is still
-// loading: Ready turns true only after a delay.
-type starting struct {
-	*fake
-	readyAt atomic.Int64 // unix nanoseconds
-	running atomic.Bool
-	known   bool
-}
-
-func newStarting(f *fake, running bool) *starting {
-	s := &starting{fake: f, known: true}
-	s.running.Store(running)
-	s.readyAt.Store(time.Now().UnixNano())
-	return s
-}
-
-func (s *starting) Ready(context.Context) bool {
-	return s.running.Load() && time.Now().UnixNano() > s.readyAt.Load()
-}
-func (s *starting) WaitReady(ctx context.Context) error {
-	for !s.Ready(ctx) {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
-	return nil
-}
-func (s *starting) Running(context.Context) (bool, bool) { return s.running.Load(), s.known }
-
 func TestSameVariantStillLoadingIsAwaitedNotRestarted(t *testing.T) {
-	st := newStarting(&fake{current: "large", up: true}, true)
-	g := newGroup(map[string]Lifecycle{"a": st}, 5*time.Second)
+	f := newRunning()
+	g := newGroup(map[string]Lifecycle{"a": f}, 5*time.Second)
 	g.Detect(context.Background())
 	// A deploy restarted the backend: it is up but loading for a while.
 	g.MarkUnready(Key{"a", "large"})
-	st.readyAt.Store(time.Now().Add(150 * time.Millisecond).UnixNano())
+	f.loadFor(150 * time.Millisecond)
 	rel, _, err := g.Acquire(context.Background(), Key{"a", "large"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	rel()
-	if acts := st.acts(); len(acts) != 0 {
+	if acts := f.acts(); len(acts) != 0 {
 		t.Fatalf("restarted a backend that was still loading: %v", acts)
 	}
 }
 
 func TestDetectAdoptsBackendStillStarting(t *testing.T) {
-	st := newStarting(&fake{current: "large", up: true}, true)
-	st.readyAt.Store(time.Now().Add(150 * time.Millisecond).UnixNano())
-	g := newGroup(map[string]Lifecycle{"a": st}, 5*time.Second)
+	f := newRunning()
+	f.loadFor(150 * time.Millisecond)
+	g := newGroup(map[string]Lifecycle{"a": f}, 5*time.Second)
 	g.Detect(context.Background())
 	if s := g.State(); s.Active != (Key{"a", "large"}) || s.Ready {
 		t.Fatalf("state = %+v, want a/large not ready", s)
@@ -533,38 +554,13 @@ func TestDetectAdoptsBackendStillStarting(t *testing.T) {
 		t.Fatal(err)
 	}
 	rel()
-	if acts := st.acts(); len(acts) != 0 {
+	if acts := f.acts(); len(acts) != 0 {
 		t.Fatalf("restarted a backend that was still starting: %v", acts)
 	}
 }
 
-// stuck is up (Running) but never becomes ready on its own, like an inference
-// server whose engine has stopped and that only reloads it when a request
-// arrives. Only a restart (Activate) brings it back. It may also be held.
-type stuck struct {
-	*starting
-	grace time.Duration
-	held  atomic.Bool
-}
-
-func newStuck(grace time.Duration) *stuck {
-	s := &stuck{starting: newStarting(&fake{current: "large", up: true}, true), grace: grace}
-	s.readyAt.Store(time.Now().Add(time.Hour).UnixNano())
-	return s
-}
-
-func (s *stuck) StartupGrace() time.Duration { return s.grace }
-func (s *stuck) Held() bool                  { return s.held.Load() }
-func (s *stuck) Activate(ctx context.Context, v string) error {
-	if err := s.fake.Activate(ctx, v); err != nil {
-		return err
-	}
-	s.readyAt.Store(time.Now().UnixNano()) // the restart reloads the engine
-	return nil
-}
-
 func TestUpButNeverReadyIsRestartedAfterStartupGrace(t *testing.T) {
-	s := newStuck(100 * time.Millisecond)
+	s := stuck(100 * time.Millisecond)
 	g := newGroup(map[string]Lifecycle{"a": s}, 5*time.Second)
 	g.Detect(context.Background()) // adopted as starting: active, not ready
 	start := time.Now()
@@ -585,7 +581,7 @@ func TestUpButNeverReadyIsRestartedAfterStartupGrace(t *testing.T) {
 }
 
 func TestHoldDuringStartupGracePreventsRestart(t *testing.T) {
-	s := newStuck(100 * time.Millisecond)
+	s := stuck(100 * time.Millisecond)
 	g := newGroup(map[string]Lifecycle{"a": s}, 5*time.Second)
 	g.Detect(context.Background())
 	go func() {
@@ -602,19 +598,11 @@ func TestHoldDuringStartupGracePreventsRestart(t *testing.T) {
 }
 
 func TestSameVariantStoppedIsRestarted(t *testing.T) {
-	f := &fake{current: "large", up: true}
-	st := newStarting(f, true)
-	g := newGroup(map[string]Lifecycle{"a": st}, 5*time.Second)
+	f := newRunning()
+	g := newGroup(map[string]Lifecycle{"a": f}, 5*time.Second)
 	g.Detect(context.Background())
 	g.MarkUnready(Key{"a", "large"})
-	st.running.Store(false) // stopped: not coming back on its own
-	go func() {
-		// Activate brings it back.
-		for len(f.acts()) == 0 {
-			time.Sleep(5 * time.Millisecond)
-		}
-		st.running.Store(true)
-	}()
+	f.setRunning(false) // not running and not coming back on its own; Activate brings it back
 	rel, _, err := g.Acquire(context.Background(), Key{"a", "large"})
 	if err != nil {
 		t.Fatal(err)
