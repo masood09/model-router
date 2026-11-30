@@ -28,12 +28,10 @@ examples/              example configuration
 ## Commands
 
 ```sh
+scripts/check.sh                     # every Go gate CI runs: gofmt, vet, staticcheck, govulncheck, race tests, coverage
 go build ./...                       # build
-go test -race ./...                  # full test suite
 go test -run Fuzz -fuzz=FuzzParse -fuzztime=30s ./internal/config   # fuzz one target
 go test -bench . -run '^$' ./internal/proxy                          # benchmarks
-go vet ./...
-gofmt -l .                           # must print nothing
 nix build                            # package
 nix flake check                      # tests + NixOS module evaluation
 docker build -t model-router .       # container image
@@ -67,8 +65,8 @@ docker build -t model-router .       # container image
 
 ## Before finishing a change
 
-- Run `gofmt -l .`, `go vet ./...` and `go test -race ./...` before declaring a
-  change done, and report failures with their output.
+- Run `scripts/check.sh` before declaring a change done, and report failures
+  with their output.
 - This repository is public. Before committing, check the diff for anything
   environment-specific (hostnames, domains, non-documentation IPs, usernames,
   home paths); see the rules above.

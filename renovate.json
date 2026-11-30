@@ -18,8 +18,8 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Go tools run in workflows as `go run <module>/cmd/<tool>@<version>` (staticcheck, govulncheck). Versions must be module versions (v0.8.2, not 2026.2.2).",
-      "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/"],
+      "description": "Go tools run in workflows and scripts as `go run <module>/cmd/<tool>@<version>` (staticcheck, govulncheck). Versions must be module versions (v0.8.2, not 2026.2.2).",
+      "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/", "/^scripts/.+\\.sh$/"],
       "matchStrings": [
         "go run (?<depName>[^@\\s]+?)/cmd/[^@\\s]+@(?<currentValue>v[0-9][^\\s]*)"
       ],
