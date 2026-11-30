@@ -140,10 +140,10 @@ func TestNewStaticBackend(t *testing.T) {
 	if !b.Static || b.UpstreamToken != "secret-token" {
 		t.Fatalf("backend = %+v", b)
 	}
-	if err := b.Driver.Activate(context.Background(), "anything"); err != nil {
+	if err := b.Activate(context.Background(), "anything"); err != nil {
 		t.Fatal(err)
 	}
-	if v, _ := b.Driver.Current(); v != "" {
+	if v, _ := b.Current(); v != "" {
 		t.Fatalf("static Current = %q", v)
 	}
 }
@@ -215,5 +215,41 @@ func TestNewRejectsEmptyToken(t *testing.T) {
 	}, NewProbeClient(http.DefaultTransport))
 	if err == nil {
 		t.Fatal("empty token accepted")
+	}
+}
+
+// Drivers that cannot see a process report "not running, unknown", so the
+// scheduler keeps its old behaviour for them.
+func TestRunningUnknownForCommandAndStatic(t *testing.T) {
+	r := readiness(time.Second)
+	cases := map[string]config.Driver{
+		"command": {Kind: config.DriverCommand, Command: &config.CommandDriver{Activate: []string{"/bin/true"}}},
+		"static":  {Kind: config.DriverStatic},
+	}
+	for name, d := range cases {
+		b, err := New(name, config.Backend{Group: "g", Upstream: "http://127.0.0.1:1", Readiness: r, Driver: d}, nil)
+		if err != nil {
+			t.Fatalf("%s: New: %v", name, err)
+		}
+		if running, known := b.Running(context.Background()); running || known {
+			t.Errorf("%s: Running = %v, %v; want false, false", name, running, known)
+		}
+	}
+}
+
+// runningDriver is a Driver whose process state is fixed by the test.
+type runningDriver struct {
+	Static
+	running, known bool
+}
+
+func (d runningDriver) Running(context.Context) (bool, bool) { return d.running, d.known }
+
+func TestRunningForwardsDriverState(t *testing.T) {
+	for _, d := range []runningDriver{{running: true, known: true}, {running: false, known: true}, {known: false}} {
+		b := &Backend{driver: d}
+		if running, known := b.Running(context.Background()); running != d.running || known != d.known {
+			t.Errorf("Running = %v, %v; want %v, %v", running, known, d.running, d.known)
+		}
 	}
 }

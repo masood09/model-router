@@ -263,16 +263,16 @@ func TestNewBuildsEachDriver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := sd.Driver.(*Systemd); !ok {
-		t.Fatalf("driver = %T", sd.Driver)
+	if _, ok := sd.driver.(*Systemd); !ok {
+		t.Fatalf("driver = %T", sd.driver)
 	}
 	cd, err := New("c", config.Backend{Group: "g", Upstream: "http://127.0.0.1:1", Readiness: r,
 		Driver: config.Driver{Kind: config.DriverCommand, Command: &config.CommandDriver{Activate: []string{"/bin/true"}}}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := cd.Driver.(*Command); !ok {
-		t.Fatalf("driver = %T", cd.Driver)
+	if _, ok := cd.driver.(*Command); !ok {
+		t.Fatalf("driver = %T", cd.driver)
 	}
 	if _, err := New("x", config.Backend{Upstream: "http://127.0.0.1:1", Readiness: r, Driver: config.Driver{Kind: "nope"}}, nil); err == nil {
 		t.Fatal("unknown driver accepted")

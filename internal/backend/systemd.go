@@ -62,9 +62,10 @@ func (s *Systemd) Deactivate(ctx context.Context) error {
 }
 
 // Running reports whether the unit is up or on its way up (systemd's
-// "active", "activating", "reloading" or "refreshing"). ok is false when the
-// state could not be read. It only queries state, so it needs no polkit rule.
-func (s *Systemd) Running(ctx context.Context) (running, ok bool) {
+// "active", "activating", "reloading" or "refreshing"). known is false when
+// the state could not be read. It only queries state, so it needs no polkit
+// rule.
+func (s *Systemd) Running(ctx context.Context) (running, known bool) {
 	state, err := output(ctx, s.timeout, []string{s.systemctl, "--no-ask-password", "is-active", s.unit})
 	if err != nil {
 		return false, false
