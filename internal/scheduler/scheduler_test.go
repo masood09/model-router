@@ -11,9 +11,8 @@ import (
 	"time"
 )
 
-// fake is a controllable Lifecycle. The zero value of every optional field
-// behaves as if the optional interface were absent: running state unknown, no
-// startup grace, not held.
+// fake is a controllable Lifecycle. By default its running state is unknown
+// and it is not held.
 type fake struct {
 	mu          sync.Mutex
 	current     string
@@ -23,14 +22,13 @@ type fake struct {
 	activateErr error
 	gate        chan struct{} // if non-nil, Activate blocks until closed or a value is sent
 
-	// Running state (Runner). When known is false the scheduler treats the
-	// state as unknown; when known is true, Ready also needs running.
+	// Running state. When known is false it is unknown; when known is true,
+	// Ready also needs running.
 	running, known bool
 	// loadingUntil models a variant that is still loading: Ready stays false
 	// until then. Activate clears it, as a restart reloads the variant.
 	loadingUntil time.Time
-	grace        time.Duration // StartupGrace
-	held         atomic.Bool   // Held; may be flipped while a test runs
+	held         atomic.Bool // Held; may be flipped while a test runs
 }
 
 func (f *fake) Activate(ctx context.Context, v string) error {
@@ -98,8 +96,6 @@ func (f *fake) Running(context.Context) (bool, bool) {
 	return f.running, f.known
 }
 
-func (f *fake) StartupGrace() time.Duration { return f.grace }
-
 func (f *fake) Held() bool { return f.held.Load() }
 
 func (f *fake) setReady(ready bool) { f.mu.Lock(); defer f.mu.Unlock(); f.up = ready }
@@ -125,22 +121,21 @@ func newRunning() *fake { return &fake{current: "large", up: true, running: true
 // stuck returns a backend that is up but never becomes ready on its own, like
 // an inference server whose engine has stopped and that only reloads it when
 // a request arrives. Only a restart (Activate) brings it back.
-func stuck(grace time.Duration) *fake {
+func stuck() *fake {
 	f := newRunning()
-	f.grace = grace
 	f.loadingUntil = time.Now().Add(time.Hour)
 	return f
 }
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
-func newGroup(backends map[string]Lifecycle, maxWait time.Duration) *Group {
-	return New(Options{Name: "gpu0", MaxWaiters: 16, MaxWait: maxWait, Refresh: time.Hour, Backends: backends, Logger: quiet()})
+func newGroup(members map[string]Member, maxWait time.Duration) *Group {
+	return New(Options{Name: "gpu0", MaxWaiters: 16, MaxWait: maxWait, Refresh: time.Hour, Members: members, Logger: quiet()})
 }
 
 func TestDetectAndFastPath(t *testing.T) {
 	a := &fake{current: "large", up: true}
-	g := newGroup(map[string]Lifecycle{"a": a}, time.Second)
+	g := newGroup(map[string]Member{"a": {Lifecycle: a}}, time.Second)
 	g.Detect(context.Background())
 	if s := g.State(); s.Active != (Key{"a", "large"}) || !s.Ready {
 		t.Fatalf("state = %+v", s)
@@ -164,7 +159,7 @@ func TestDetectAndFastPath(t *testing.T) {
 
 func TestHeldBackendIsNeverStarted(t *testing.T) {
 	a := &fake{current: "large", up: true}
-	g := newGroup(map[string]Lifecycle{"a": a}, time.Second)
+	g := newGroup(map[string]Member{"a": {Lifecycle: a}}, time.Second)
 	g.Detect(context.Background())
 	a.held.Store(true)
 
@@ -195,7 +190,7 @@ func TestHeldBackendIsNeverStarted(t *testing.T) {
 // away when the switch would run, instead of starting the backend.
 func TestHoldAppearingWhileQueuedRefusesTheSwitch(t *testing.T) {
 	a := &fake{current: "large", up: true}
-	g := newGroup(map[string]Lifecycle{"a": a}, 5*time.Second)
+	g := newGroup(map[string]Member{"a": {Lifecycle: a}}, 5*time.Second)
 	g.Detect(context.Background())
 
 	relLarge, _, err := g.Acquire(context.Background(), Key{"a", "large"})
@@ -234,7 +229,7 @@ func TestHoldAppearingWhileQueuedRefusesTheSwitch(t *testing.T) {
 
 func TestSwitchWaitsForInFlight(t *testing.T) {
 	a := &fake{current: "large", up: true}
-	g := newGroup(map[string]Lifecycle{"a": a}, 5*time.Second)
+	g := newGroup(map[string]Member{"a": {Lifecycle: a}}, 5*time.Second)
 	g.Detect(context.Background())
 
 	relLarge, _, err := g.Acquire(context.Background(), Key{"a", "large"})
@@ -282,7 +277,7 @@ func TestSwitchWaitsForInFlight(t *testing.T) {
 
 func TestWaitersForSameVariantShareOneSwitch(t *testing.T) {
 	a := &fake{current: "large", up: true, gate: make(chan struct{})}
-	g := newGroup(map[string]Lifecycle{"a": a}, 5*time.Second)
+	g := newGroup(map[string]Member{"a": {Lifecycle: a}}, 5*time.Second)
 	g.Detect(context.Background())
 
 	var wg sync.WaitGroup
@@ -313,7 +308,7 @@ func TestWaitersForSameVariantShareOneSwitch(t *testing.T) {
 func TestSwitchAcrossBackendsDeactivatesPrevious(t *testing.T) {
 	a := &fake{current: "x", up: true}
 	b := &fake{}
-	g := newGroup(map[string]Lifecycle{"a": a, "b": b}, 5*time.Second)
+	g := newGroup(map[string]Member{"a": {Lifecycle: a}, "b": {Lifecycle: b}}, 5*time.Second)
 	g.Detect(context.Background())
 	rel, _, err := g.Acquire(context.Background(), Key{"b", "y"})
 	if err != nil {
@@ -329,7 +324,7 @@ func TestSwitchFailureFailsWaitersAndRecovers(t *testing.T) {
 	a := &fake{current: "large", up: true, activateErr: errors.New("boom")}
 	var switches atomic.Int32
 	g := New(Options{Name: "gpu0", MaxWaiters: 4, MaxWait: time.Second, Refresh: time.Hour,
-		Backends: map[string]Lifecycle{"a": a}, Logger: quiet(),
+		Members: map[string]Member{"a": {Lifecycle: a}}, Logger: quiet(),
 		Observer: Observer{Switch: func(string, Key, Key, time.Duration, error) { switches.Add(1) }}})
 	g.Detect(context.Background())
 	_, _, err := g.Acquire(context.Background(), Key{"a", "small"})
@@ -356,7 +351,7 @@ func TestSwitchFailureFailsWaitersAndRecovers(t *testing.T) {
 func TestQueueTimeout(t *testing.T) {
 	a := &fake{current: "large", up: true, gate: make(chan struct{})}
 	defer close(a.gate)
-	g := newGroup(map[string]Lifecycle{"a": a}, 60*time.Millisecond)
+	g := newGroup(map[string]Member{"a": {Lifecycle: a}}, 60*time.Millisecond)
 	g.Detect(context.Background())
 	_, _, err := g.Acquire(context.Background(), Key{"a", "small"})
 	if !errors.Is(err, ErrTimeout) {
@@ -369,7 +364,7 @@ func TestQueueTimeout(t *testing.T) {
 
 func TestCancelledWaiterLeavesQueue(t *testing.T) {
 	a := &fake{current: "large", up: true}
-	g := newGroup(map[string]Lifecycle{"a": a}, 5*time.Second)
+	g := newGroup(map[string]Member{"a": {Lifecycle: a}}, 5*time.Second)
 	g.Detect(context.Background())
 	relLarge, _, _ := g.Acquire(context.Background(), Key{"a", "large"})
 
@@ -398,7 +393,7 @@ func TestQueueFull(t *testing.T) {
 	a := &fake{current: "large", up: true, gate: make(chan struct{})}
 	defer close(a.gate)
 	g := New(Options{Name: "g", MaxWaiters: 1, MaxWait: time.Second, Refresh: time.Hour,
-		Backends: map[string]Lifecycle{"a": a}, Logger: quiet()})
+		Members: map[string]Member{"a": {Lifecycle: a}}, Logger: quiet()})
 	g.Detect(context.Background())
 	go func() { _, _, _ = g.Acquire(context.Background(), Key{"a", "small"}) }()
 	time.Sleep(30 * time.Millisecond)
@@ -408,7 +403,7 @@ func TestQueueFull(t *testing.T) {
 }
 
 func TestUnknownBackend(t *testing.T) {
-	g := newGroup(map[string]Lifecycle{"a": &fake{}}, time.Second)
+	g := newGroup(map[string]Member{"a": {Lifecycle: &fake{}}}, time.Second)
 	if _, _, err := g.Acquire(context.Background(), Key{"zzz", "v"}); err == nil {
 		t.Fatal("unknown backend accepted")
 	}
@@ -416,7 +411,7 @@ func TestUnknownBackend(t *testing.T) {
 
 func TestMarkUnreadyRechecksWithoutRestart(t *testing.T) {
 	a := &fake{current: "large", up: true}
-	g := newGroup(map[string]Lifecycle{"a": a}, time.Second)
+	g := newGroup(map[string]Member{"a": {Lifecycle: a}}, time.Second)
 	g.Detect(context.Background())
 	g.MarkUnready(Key{"a", "large"})
 	if g.State().Ready {
@@ -434,7 +429,7 @@ func TestMarkUnreadyRechecksWithoutRestart(t *testing.T) {
 
 func TestDownBackendIsRestarted(t *testing.T) {
 	a := &fake{current: "large", up: false}
-	g := newGroup(map[string]Lifecycle{"a": a}, time.Second)
+	g := newGroup(map[string]Member{"a": {Lifecycle: a}}, time.Second)
 	g.Detect(context.Background())
 	if g.State().Active.Backend != "" {
 		t.Fatal("down backend detected as active")
@@ -451,7 +446,7 @@ func TestDownBackendIsRestarted(t *testing.T) {
 
 func TestRefreshTracksReadiness(t *testing.T) {
 	a := &fake{current: "large", up: true}
-	g := newGroup(map[string]Lifecycle{"a": a}, time.Second)
+	g := newGroup(map[string]Member{"a": {Lifecycle: a}}, time.Second)
 	g.Detect(context.Background())
 	a.setReady(false)
 	g.refreshOnce(context.Background())
@@ -468,7 +463,7 @@ func TestRefreshTracksReadiness(t *testing.T) {
 func TestRunStopsOnCancel(t *testing.T) {
 	a := &fake{current: "large", up: true}
 	g := New(Options{Name: "g", MaxWaiters: 1, MaxWait: time.Second, Refresh: 5 * time.Millisecond,
-		Backends: map[string]Lifecycle{"a": a}, Logger: quiet()})
+		Members: map[string]Member{"a": {Lifecycle: a}}, Logger: quiet()})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { g.Run(ctx); close(done) }()
@@ -487,7 +482,7 @@ func TestRunStopsOnCancel(t *testing.T) {
 func TestConcurrentMixedLoad(t *testing.T) {
 	a := &fake{current: "v0", up: true}
 	g := New(Options{Name: "g", MaxWaiters: 1000, MaxWait: 10 * time.Second, Refresh: time.Hour,
-		Backends: map[string]Lifecycle{"a": a}, Logger: quiet()})
+		Members: map[string]Member{"a": {Lifecycle: a}}, Logger: quiet()})
 	g.Detect(context.Background())
 	var wg sync.WaitGroup
 	var maxInflightWrong atomic.Bool
@@ -526,7 +521,7 @@ func TestKeyString(t *testing.T) {
 
 func TestSameVariantStillLoadingIsAwaitedNotRestarted(t *testing.T) {
 	f := newRunning()
-	g := newGroup(map[string]Lifecycle{"a": f}, 5*time.Second)
+	g := newGroup(map[string]Member{"a": {Lifecycle: f}}, 5*time.Second)
 	g.Detect(context.Background())
 	// A deploy restarted the backend: it is up but loading for a while.
 	g.MarkUnready(Key{"a", "large"})
@@ -544,7 +539,7 @@ func TestSameVariantStillLoadingIsAwaitedNotRestarted(t *testing.T) {
 func TestDetectAdoptsBackendStillStarting(t *testing.T) {
 	f := newRunning()
 	f.loadFor(150 * time.Millisecond)
-	g := newGroup(map[string]Lifecycle{"a": f}, 5*time.Second)
+	g := newGroup(map[string]Member{"a": {Lifecycle: f}}, 5*time.Second)
 	g.Detect(context.Background())
 	if s := g.State(); s.Active != (Key{"a", "large"}) || s.Ready {
 		t.Fatalf("state = %+v, want a/large not ready", s)
@@ -560,8 +555,8 @@ func TestDetectAdoptsBackendStillStarting(t *testing.T) {
 }
 
 func TestUpButNeverReadyIsRestartedAfterStartupGrace(t *testing.T) {
-	s := stuck(100 * time.Millisecond)
-	g := newGroup(map[string]Lifecycle{"a": s}, 5*time.Second)
+	s := stuck()
+	g := newGroup(map[string]Member{"a": {Lifecycle: s, StartupGrace: 100 * time.Millisecond}}, 5*time.Second)
 	g.Detect(context.Background()) // adopted as starting: active, not ready
 	start := time.Now()
 	rel, _, err := g.Acquire(context.Background(), Key{"a", "large"})
@@ -581,8 +576,8 @@ func TestUpButNeverReadyIsRestartedAfterStartupGrace(t *testing.T) {
 }
 
 func TestHoldDuringStartupGracePreventsRestart(t *testing.T) {
-	s := stuck(100 * time.Millisecond)
-	g := newGroup(map[string]Lifecycle{"a": s}, 5*time.Second)
+	s := stuck()
+	g := newGroup(map[string]Member{"a": {Lifecycle: s, StartupGrace: 100 * time.Millisecond}}, 5*time.Second)
 	g.Detect(context.Background())
 	go func() {
 		time.Sleep(30 * time.Millisecond)
@@ -599,7 +594,7 @@ func TestHoldDuringStartupGracePreventsRestart(t *testing.T) {
 
 func TestSameVariantStoppedIsRestarted(t *testing.T) {
 	f := newRunning()
-	g := newGroup(map[string]Lifecycle{"a": f}, 5*time.Second)
+	g := newGroup(map[string]Member{"a": {Lifecycle: f}}, 5*time.Second)
 	g.Detect(context.Background())
 	g.MarkUnready(Key{"a", "large"})
 	f.setRunning(false) // not running and not coming back on its own; Activate brings it back
@@ -615,12 +610,12 @@ func TestSameVariantStoppedIsRestarted(t *testing.T) {
 
 func TestDetectIsDeterministic(t *testing.T) {
 	for range 20 {
-		backends := map[string]Lifecycle{
-			"zeta":  &fake{current: "z", up: true},
-			"alpha": &fake{current: "a", up: true},
-			"mid":   &fake{current: "m", up: true},
+		members := map[string]Member{
+			"zeta":  {Lifecycle: &fake{current: "z", up: true}},
+			"alpha": {Lifecycle: &fake{current: "a", up: true}},
+			"mid":   {Lifecycle: &fake{current: "m", up: true}},
 		}
-		g := newGroup(backends, time.Second)
+		g := newGroup(members, time.Second)
 		g.Detect(context.Background())
 		if got := g.State().Active; got != (Key{"alpha", "a"}) {
 			t.Fatalf("detected %v, want alpha/a (first by name)", got)
@@ -632,7 +627,7 @@ func TestSwitchCancelledWithGroupContext(t *testing.T) {
 	a := &fake{current: "large", up: true, gate: make(chan struct{})} // Activate blocks until ctx ends
 	ctx, cancel := context.WithCancel(context.Background())
 	g := New(Options{Name: "g", MaxWaiters: 4, MaxWait: 10 * time.Second, Refresh: time.Hour,
-		Backends: map[string]Lifecycle{"a": a}, Logger: quiet(), Context: ctx})
+		Members: map[string]Member{"a": {Lifecycle: a}}, Logger: quiet(), Context: ctx})
 	g.Detect(context.Background())
 	errc := make(chan error, 1)
 	go func() {

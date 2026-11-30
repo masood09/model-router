@@ -34,17 +34,8 @@ type Server struct {
 	stopBG context.CancelFunc
 }
 
-// lifecycle adapts a backend to scheduler.Lifecycle.
-type lifecycle struct{ b *backend.Backend }
-
-func (l lifecycle) Activate(ctx context.Context, v string) error      { return l.b.Activate(ctx, v) }
-func (l lifecycle) Deactivate(ctx context.Context) error              { return l.b.Deactivate(ctx) }
-func (l lifecycle) WaitReady(ctx context.Context) error               { return l.b.WaitReady(ctx) }
-func (l lifecycle) Ready(ctx context.Context) bool                    { return l.b.Ready(ctx) }
-func (l lifecycle) Current() (string, error)                          { return l.b.Current() }
-func (l lifecycle) Running(ctx context.Context) (running, known bool) { return l.b.Running(ctx) }
-func (l lifecycle) Held() bool                                        { return l.b.Held() }
-func (l lifecycle) StartupGrace() time.Duration                       { return l.b.StartupGrace }
+// A backend satisfies the scheduler's interface directly.
+var _ scheduler.Lifecycle = (*backend.Backend)(nil)
 
 // NewTransport returns the shared upstream transport. It ignores proxy
 // environment variables so upstream traffic always goes where it is
@@ -108,10 +99,10 @@ func New(cfg *config.Config, log *slog.Logger) (*Server, error) {
 	bg, stopBG := context.WithCancel(context.Background())
 	groups := map[string]*scheduler.Group{}
 	for gname, gc := range cfg.Groups {
-		members := map[string]scheduler.Lifecycle{}
+		members := map[string]scheduler.Member{}
 		for name, b := range backends {
 			if b.Group == gname {
-				members[name] = lifecycle{b}
+				members[name] = scheduler.Member{Lifecycle: b, StartupGrace: b.StartupGrace}
 			}
 		}
 		if len(members) == 0 {
@@ -119,7 +110,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Server, error) {
 		}
 		groups[gname] = scheduler.New(scheduler.Options{
 			Name: gname, MaxWaiters: gc.MaxWaiters, MaxWait: gc.MaxWait.D(), Refresh: gc.StateRefresh.D(),
-			Backends: members, Observer: obs, Logger: log, Context: bg,
+			Members: members, Observer: obs, Logger: log, Context: bg,
 		})
 	}
 	registerGauges(reg, groups)

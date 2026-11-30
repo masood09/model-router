@@ -7,8 +7,8 @@
 // new requests for the current variant queue too, so a steady stream of them
 // cannot starve the waiting variant. In-flight requests are never cut off.
 //
-// A backend parked by a hold (see Holder) is never switched to: the waiters
-// for it fail with ErrHeld, and the group's state is left as it was.
+// A held backend (see Lifecycle.Held) is never switched to: the waiters for
+// it fail with ErrHeld, and the group's state is left as it was.
 package scheduler
 
 import (
@@ -46,30 +46,27 @@ type Lifecycle interface {
 	WaitReady(ctx context.Context) error
 	Ready(ctx context.Context) bool
 	Current() (string, error)
-}
-
-// Runner is implemented by lifecycles that can tell whether the backend's
-// process is up or starting (for example a systemd unit that is active or
-// activating). It lets the scheduler wait for a backend that is merely still
-// loading instead of restarting it. ok is false when the state is unknown.
-type Runner interface {
-	Running(ctx context.Context) (running, ok bool)
-}
-
-// StartupGracer is implemented by Runners that bound how long a backend that
-// is up but not ready is waited for before it is restarted. A process can be
-// up yet never become ready on its own, such as a server whose engine has
-// stopped and that only reloads it when a request reaches it; the router
-// sends none while it waits. Without it the wait lasts as long as WaitReady.
-type StartupGracer interface {
-	StartupGrace() time.Duration
-}
-
-// Holder is implemented by lifecycles that another process can park. While
-// Held is true the scheduler does not activate, restart or wait for the
-// backend.
-type Holder interface {
+	// Running reports whether the backend's process is running: up or on its
+	// way up (for example a systemd unit that is active or activating). It
+	// lets the scheduler wait for a backend that is merely still loading
+	// instead of restarting it. known is false when the running state is
+	// unknown.
+	Running(ctx context.Context) (running, known bool)
+	// Held reports whether the backend is held: its hardware is lent to
+	// something else. While it is, the scheduler does not activate, restart or
+	// wait for the backend.
 	Held() bool
+}
+
+// Member is one backend of a group, with its settings.
+type Member struct {
+	Lifecycle Lifecycle
+	// StartupGrace bounds how long a backend that is running but not ready is
+	// waited for before it is restarted. A process can be up yet never become
+	// ready on its own, such as one whose engine has stopped and that only
+	// reloads it when a request reaches it; the router sends none while it
+	// waits. Zero means the wait lasts as long as WaitReady.
+	StartupGrace time.Duration
 }
 
 // Errors returned by Acquire.
@@ -92,7 +89,7 @@ type Options struct {
 	MaxWaiters int
 	MaxWait    time.Duration
 	Refresh    time.Duration
-	Backends   map[string]Lifecycle
+	Members    map[string]Member // keyed by backend name
 	Observer   Observer
 	Logger     *slog.Logger
 	// Context bounds switches: cancelling it aborts one in progress (its
@@ -111,7 +108,7 @@ type Group struct {
 	maxWaiters int
 	maxWait    time.Duration
 	refresh    time.Duration
-	backends   map[string]Lifecycle
+	members    map[string]Member
 	names      []string // backend names, sorted, for deterministic detection
 	obs        Observer
 	log        *slog.Logger
@@ -136,8 +133,8 @@ func New(o Options) *Group {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	names := make([]string, 0, len(o.Backends))
-	for n := range o.Backends {
+	names := make([]string, 0, len(o.Members))
+	for n := range o.Members {
 		names = append(names, n)
 	}
 	sort.Strings(names)
@@ -146,7 +143,7 @@ func New(o Options) *Group {
 		maxWaiters: o.MaxWaiters,
 		maxWait:    o.MaxWait,
 		refresh:    o.Refresh,
-		backends:   o.Backends,
+		members:    o.Members,
 		names:      names,
 		obs:        o.Observer,
 		log:        log.With("group", o.Name),
@@ -176,7 +173,7 @@ func (g *Group) State() State {
 // triggers a switch.
 func (g *Group) Detect(ctx context.Context) {
 	for _, name := range g.names {
-		b := g.backends[name]
+		b := g.members[name].Lifecycle
 		if !b.Ready(ctx) {
 			continue
 		}
@@ -197,12 +194,8 @@ func (g *Group) Detect(ctx context.Context) {
 	// then waits for the load instead of restarting the backend, which is
 	// what happens when the router and its backend restart together.
 	for _, name := range g.names {
-		b := g.backends[name]
-		r, ok := b.(Runner)
-		if !ok {
-			continue
-		}
-		if running, known := r.Running(ctx); !known || !running {
+		b := g.members[name].Lifecycle
+		if running, known := b.Running(ctx); !known || !running {
 			continue
 		}
 		v, err := b.Current()
@@ -246,7 +239,7 @@ func (g *Group) refreshOnce(ctx context.Context) {
 		g.Detect(ctx)
 		return
 	}
-	ok := g.backends[snap.Backend].Ready(ctx)
+	ok := g.members[snap.Backend].Lifecycle.Ready(ctx)
 	g.mu.Lock()
 	if !g.switching && g.active == snap && g.ready != ok {
 		g.ready = ok
@@ -272,7 +265,7 @@ func (g *Group) MarkUnready(key Key) {
 // the caller as in flight. The returned release must be called exactly once
 // when the request is finished. It also returns how long the caller waited.
 func (g *Group) Acquire(ctx context.Context, key Key) (release func(), waited time.Duration, err error) {
-	if _, ok := g.backends[key.Backend]; !ok {
+	if _, ok := g.members[key.Backend]; !ok {
 		return nil, 0, fmt.Errorf("backend %q is not in group %q", key.Backend, g.name)
 	}
 	g.mu.Lock()
@@ -421,10 +414,11 @@ func (g *Group) switchTo(from, to Key) {
 }
 
 func (g *Group) doSwitch(ctx context.Context, from, to Key) error {
-	target := g.backends[to.Backend]
+	member := g.members[to.Backend]
+	target := member.Lifecycle
 	// Checked here, as well as when a request is admitted, because a hold can
 	// appear while requests are queued. A held backend is never started.
-	if h, ok := target.(Holder); ok && h.Held() {
+	if target.Held() {
 		return ErrHeld
 	}
 	if from == to {
@@ -437,20 +431,18 @@ func (g *Group) doSwitch(ctx context.Context, from, to Key) error {
 		// is still not ready when the wait ends, it is up but stuck, so it is
 		// restarted below rather than failing the switch, which would leave
 		// every later request waiting for it the same way.
-		if r, ok := target.(Runner); ok {
-			if running, known := r.Running(ctx); known && running {
-				if err := g.awaitStarting(ctx, target, to); err == nil || ctx.Err() != nil {
-					return err
-				}
-				// A hold can appear during a long wait: never restart into it.
-				if h, ok := target.(Holder); ok && h.Held() {
-					return ErrHeld
-				}
+		if running, known := target.Running(ctx); known && running {
+			if err := g.awaitStarting(ctx, member, to); err == nil || ctx.Err() != nil {
+				return err
+			}
+			// A hold can appear during a long wait: never restart into it.
+			if target.Held() {
+				return ErrHeld
 			}
 		}
 	}
 	if from.Backend != "" && from.Backend != to.Backend {
-		if err := g.backends[from.Backend].Deactivate(ctx); err != nil {
+		if err := g.members[from.Backend].Lifecycle.Deactivate(ctx); err != nil {
 			return fmt.Errorf("deactivate %s: %w", from.Backend, err)
 		}
 	}
@@ -462,17 +454,17 @@ func (g *Group) doSwitch(ctx context.Context, from, to Key) error {
 
 // awaitStarting waits for a backend whose process is up to become ready,
 // for at most its startup grace when it has one.
-func (g *Group) awaitStarting(ctx context.Context, target Lifecycle, key Key) error {
+func (g *Group) awaitStarting(ctx context.Context, member Member, key Key) error {
 	wctx := ctx
 	attrs := []any{"active", key.String()}
-	if s, ok := target.(StartupGracer); ok && s.StartupGrace() > 0 {
+	if grace := member.StartupGrace; grace > 0 {
 		var cancel context.CancelFunc
-		wctx, cancel = context.WithTimeout(ctx, s.StartupGrace())
+		wctx, cancel = context.WithTimeout(ctx, grace)
 		defer cancel()
-		attrs = append(attrs, "grace", s.StartupGrace().String())
+		attrs = append(attrs, "grace", grace.String())
 	}
 	g.log.Info("backend is starting; waiting for it instead of restarting", attrs...)
-	err := target.WaitReady(wctx)
+	err := member.Lifecycle.WaitReady(wctx)
 	if err != nil && ctx.Err() == nil {
 		g.log.Warn("backend is up but did not become ready; restarting it",
 			append(attrs, "error", err.Error())...)
