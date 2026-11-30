@@ -65,8 +65,30 @@ docker build -t model-router .       # container image
 - **Tests accompany changes.** New behaviour needs unit tests; anything touching
   request flow needs an integration test in `internal/server`. Run with `-race`.
 
+## Before finishing a change
+
+- Run `gofmt -l .`, `go vet ./...` and `go test -race ./...` before declaring a
+  change done, and report failures with their output.
+- This repository is public. Before committing, check the diff for anything
+  environment-specific (hostnames, domains, non-documentation IPs, usernames,
+  home paths); see the rules above.
+
 ## Commit style
 
 Conventional Commits: `<type>(<scope>): <summary>`, imperative, at most 72
 characters, with a body that explains why. One logical change per commit.
 Types: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, `ci`, `chore`.
+
+## Agent skills
+
+### Issue tracker
+
+Issues are tracked in GitHub Issues for this repo, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default triage labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`), each named after its role. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
