@@ -24,25 +24,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: gofmt
-        run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "$unformatted" ]; then echo "::error::gofmt needed:"; echo "$unformatted"; exit 1; fi
-      - name: go vet
-        run: go vet ./...
-      - name: staticcheck
-        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
-      - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.3.0 ./...
-      - name: test (race, coverage)
-        run: go test -race -count=1 -coverprofile=coverage.out -covermode=atomic ./...
-      - name: coverage gate (internal packages >= 80%)
-        run: |
-          go tool cover -func=coverage.out | tail -1
-          grep -v '/cmd/' coverage.out > coverage.internal.out
-          pct="$(go tool cover -func=coverage.internal.out | awk '/^total:/ {sub("%","",$3); print $3}')"
-          echo "internal coverage: ${pct}%"
-          awk -v p="$pct" 'BEGIN { exit (p >= 80) ? 0 : 1 }'
+      - name: gofmt, vet, staticcheck, govulncheck, test, coverage gate
+        run: scripts/check.sh
       - name: fuzz (short)
         run: |
           go test -run '^$' -fuzz=FuzzParse -fuzztime=30s ./internal/config

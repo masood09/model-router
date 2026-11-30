@@ -32,7 +32,7 @@ Create a GitHub issue.
 
 ## When a skill says "fetch the relevant ticket"
 
-Read it as in **Read an issue** above.
+Read it as in **Read an issue** above. If its body has a **Parent** section, read that issue too: its Implementation and Testing Decisions bind the child.
 
 ## Wayfinding operations
 

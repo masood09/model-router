@@ -12,28 +12,18 @@ and the router serialises switches so in-flight requests are never interrupted.
 
 ## Layout
 
-```
-cmd/model-router/      entry point: flags, signal handling
-internal/config/       JSON config schema, defaults, validation
-internal/backend/      backend lifecycle drivers (systemd, command, static) and readiness probe
-internal/scheduler/    per-group switching queue
-internal/proxy/        HTTP routing, field injection, streaming relay, /v1/models
-internal/auth/         bearer-token checks
-internal/metrics/      Prometheus text-format metrics
-internal/server/       wires config into a running server; integration tests live here
-nix/module.nix         generic NixOS module
-examples/              example configuration
-```
+- Integration tests live in `internal/server`, which wires the config into a
+  running server.
+- `nix/module.nix` is a generic NixOS module: nothing in it is specific to one
+  deployment.
 
 ## Commands
 
 ```sh
+scripts/check.sh                     # every Go gate CI runs: gofmt, vet, staticcheck, govulncheck, race tests, coverage
 go build ./...                       # build
-go test -race ./...                  # full test suite
 go test -run Fuzz -fuzz=FuzzParse -fuzztime=30s ./internal/config   # fuzz one target
 go test -bench . -run '^$' ./internal/proxy                          # benchmarks
-go vet ./...
-gofmt -l .                           # must print nothing
 nix build                            # package
 nix flake check                      # tests + NixOS module evaluation
 docker build -t model-router .       # container image
@@ -48,7 +38,10 @@ docker build -t model-router .       # container image
   no real hostnames, domains, IP addresses (other than loopback and documentation
   ranges such as `192.0.2.0/24`), usernames, home paths, or personal details in
   code, docs, examples, tests or commit messages. Use `example.org`, `127.0.0.1`
-  and placeholder unit names such as `llm-backend.service`.
+  and placeholder unit names such as `llm-backend.service`. A test in
+  `internal/repocheck` enforces the patterns on tracked files. To also check a
+  private banned-word list, set `MODEL_ROUTER_BANNED_WORDS_FILE` to it and opt
+  in to the pre-commit hook with `git config core.hooksPath .githooks`.
 - **Configurable, not hard-coded.** Ports, paths, unit names, model names,
   timeouts and limits come from the config file. Defaults must be safe
   (loopback listen address, bounded body sizes, finite timeouts).
@@ -67,11 +60,10 @@ docker build -t model-router .       # container image
 
 ## Before finishing a change
 
-- Run `gofmt -l .`, `go vet ./...` and `go test -race ./...` before declaring a
-  change done, and report failures with their output.
-- This repository is public. Before committing, check the diff for anything
-  environment-specific (hostnames, domains, non-documentation IPs, usernames,
-  home paths); see the rules above.
+- Run `scripts/check.sh` before declaring a change done, and report failures
+  with their output.
+- Commit messages are not scanned: keep them free of environment-specific
+  details too.
 
 ## Commit style
 

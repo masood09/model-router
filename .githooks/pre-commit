@@ -1,0 +1,7 @@
+#!/bin/sh
+# Checks tracked files for environment-specific content before each commit.
+# Opt in once per clone with:  git config core.hooksPath .githooks
+# To also check a private banned-word list (one word per line, kept outside
+# the repository), set MODEL_ROUTER_BANNED_WORDS_FILE to its path.
+set -eu
+exec go test -count=1 -run '^TestRepositoryHasNoEnvironmentSpecificContent$' ./internal/repocheck
