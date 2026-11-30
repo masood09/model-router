@@ -37,25 +37,14 @@ type Server struct {
 // lifecycle adapts a backend to scheduler.Lifecycle.
 type lifecycle struct{ b *backend.Backend }
 
-func (l lifecycle) Activate(ctx context.Context, v string) error { return l.b.Driver.Activate(ctx, v) }
-func (l lifecycle) Deactivate(ctx context.Context) error         { return l.b.Driver.Deactivate(ctx) }
-func (l lifecycle) WaitReady(ctx context.Context) error          { return l.b.WaitReady(ctx) }
-func (l lifecycle) Ready(ctx context.Context) bool               { return l.b.Ready(ctx) }
-func (l lifecycle) Current() (string, error)                     { return l.b.Driver.Current() }
-func (l lifecycle) Held() bool                                   { return l.b.Held() }
-func (l lifecycle) StartupGrace() time.Duration                  { return l.b.StartupGrace }
-
-// Running forwards to drivers that can report their process state, so the
-// scheduler waits for a backend that is still loading instead of
-// restarting it.
-func (l lifecycle) Running(ctx context.Context) (running, ok bool) {
-	if r, isRunner := l.b.Driver.(interface {
-		Running(context.Context) (bool, bool)
-	}); isRunner {
-		return r.Running(ctx)
-	}
-	return false, false
-}
+func (l lifecycle) Activate(ctx context.Context, v string) error      { return l.b.Activate(ctx, v) }
+func (l lifecycle) Deactivate(ctx context.Context) error              { return l.b.Deactivate(ctx) }
+func (l lifecycle) WaitReady(ctx context.Context) error               { return l.b.WaitReady(ctx) }
+func (l lifecycle) Ready(ctx context.Context) bool                    { return l.b.Ready(ctx) }
+func (l lifecycle) Current() (string, error)                          { return l.b.Current() }
+func (l lifecycle) Running(ctx context.Context) (running, known bool) { return l.b.Running(ctx) }
+func (l lifecycle) Held() bool                                        { return l.b.Held() }
+func (l lifecycle) StartupGrace() time.Duration                       { return l.b.StartupGrace }
 
 // NewTransport returns the shared upstream transport. It ignores proxy
 // environment variables so upstream traffic always goes where it is

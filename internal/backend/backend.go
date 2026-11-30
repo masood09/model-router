@@ -26,9 +26,15 @@ type Driver interface {
 	// Current reports the variant the driver believes is selected, or "" if
 	// unknown.
 	Current() (string, error)
+
+	// Running reports whether the backend's process is up or on its way up.
+	// known is false when the driver cannot tell.
+	Running(ctx context.Context) (running, known bool)
 }
 
 // Backend is a configured upstream with its lifecycle driver and probe.
+// Build one with New: without it a Backend has no driver or probe, so only
+// Held is safe to call.
 type Backend struct {
 	Name     string
 	Group    string
@@ -50,7 +56,7 @@ type Backend struct {
 	// before the scheduler restarts it.
 	StartupGrace time.Duration
 
-	Driver Driver
+	driver Driver
 	probe  *Probe
 }
 
@@ -82,15 +88,34 @@ func New(name string, c config.Backend, client *http.Client) (*Backend, error) {
 	switch c.Driver.Kind {
 	case config.DriverStatic:
 		b.Static = true
-		b.Driver = Static{}
+		b.driver = Static{}
 	case config.DriverSystemd:
-		b.Driver = NewSystemd(*c.Driver.Systemd)
+		b.driver = NewSystemd(*c.Driver.Systemd)
 	case config.DriverCommand:
-		b.Driver = NewCommand(*c.Driver.Command)
+		b.driver = NewCommand(*c.Driver.Command)
 	default:
 		return nil, fmt.Errorf("backend %s: unknown driver kind %q", name, c.Driver.Kind)
 	}
 	return b, nil
+}
+
+// The lifecycle methods below pass through to the backend's driver; see
+// Driver for what each one means.
+
+// Activate makes variant the one the backend serves.
+func (b *Backend) Activate(ctx context.Context, variant string) error {
+	return b.driver.Activate(ctx, variant)
+}
+
+// Deactivate stops the backend.
+func (b *Backend) Deactivate(ctx context.Context) error { return b.driver.Deactivate(ctx) }
+
+// Current reports the variant the driver believes is selected.
+func (b *Backend) Current() (string, error) { return b.driver.Current() }
+
+// Running reports whether the backend's process is up or on its way up.
+func (b *Backend) Running(ctx context.Context) (running, known bool) {
+	return b.driver.Running(ctx)
 }
 
 // Ready runs one readiness probe.
@@ -136,6 +161,10 @@ func (Static) Deactivate(context.Context) error { return nil }
 
 // Current returns "" because a static backend serves every variant.
 func (Static) Current() (string, error) { return "", nil }
+
+// Running reports "not running, unknown": a static upstream has no process
+// the router can see.
+func (Static) Running(context.Context) (running, known bool) { return false, false }
 
 // sleepCtx waits for d or until ctx ends.
 func sleepCtx(ctx context.Context, d time.Duration) error {

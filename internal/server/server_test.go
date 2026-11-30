@@ -430,9 +430,35 @@ func TestEndToEndHoldBlocksSwitching(t *testing.T) {
 	}
 }
 
+// The adapter reaches the driver only through the backend's own methods.
+func TestLifecycleForwardsToBackend(t *testing.T) {
+	b, err := backend.New("remote", config.Backend{
+		Upstream:  "http://127.0.0.1:1",
+		Driver:    config.Driver{Kind: config.DriverStatic},
+		Readiness: config.Readiness{Path: "/", ExpectStatus: 200, Interval: config.Duration(time.Millisecond), Timeout: config.Duration(time.Second), RequestTimeout: config.Duration(time.Second)},
+	}, backend.NewProbeClient(http.DefaultTransport))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	l := lifecycle{b}
+	ctx := context.Background()
+	if err := l.Activate(ctx, "anything"); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+	if v, err := l.Current(); v != "" || err != nil {
+		t.Fatalf("Current = %q, %v; want \"\", nil", v, err)
+	}
+	if running, known := l.Running(ctx); running || known {
+		t.Fatalf("Running = %v, %v; want false, false", running, known)
+	}
+	if err := l.Deactivate(ctx); err != nil {
+		t.Fatalf("Deactivate: %v", err)
+	}
+}
+
 func TestLifecycleForwardsHeld(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "held")
-	l := lifecycle{&backend.Backend{Driver: backend.Static{}, HoldFile: marker}}
+	l := lifecycle{&backend.Backend{HoldFile: marker}}
 	if l.Held() {
 		t.Fatal("held without a marker")
 	}
@@ -441,28 +467,6 @@ func TestLifecycleForwardsHeld(t *testing.T) {
 	}
 	if !l.Held() {
 		t.Fatal("marker not forwarded")
-	}
-}
-
-// runningDriver is a backend.Driver that reports a process state.
-type runningDriver struct {
-	backend.Static
-	running, known bool
-}
-
-func (d runningDriver) Running(context.Context) (bool, bool) { return d.running, d.known }
-
-func TestLifecycleForwardsRunning(t *testing.T) {
-	for _, d := range []runningDriver{{running: true, known: true}, {running: false, known: true}, {known: false}} {
-		running, known := lifecycle{&backend.Backend{Driver: d}}.Running(context.Background())
-		if running != d.running || known != d.known {
-			t.Errorf("Running = %v, %v; want %v, %v", running, known, d.running, d.known)
-		}
-	}
-	// Drivers that cannot tell report "unknown", so the scheduler keeps its
-	// old behaviour for them.
-	if running, known := (lifecycle{&backend.Backend{Driver: backend.Static{}}}).Running(context.Background()); running || known {
-		t.Fatalf("static driver: Running = %v, %v; want false, false", running, known)
 	}
 }
 

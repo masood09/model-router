@@ -69,3 +69,7 @@ func (c *Command) Current() (string, error) {
 	defer c.mu.Unlock()
 	return c.current, nil
 }
+
+// Running reports "not running, unknown": the configured commands give no way
+// to query process state.
+func (c *Command) Running(context.Context) (running, known bool) { return false, false }
