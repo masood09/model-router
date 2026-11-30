@@ -3,6 +3,12 @@
 Read during review. Mechanical rules live in `scripts/check.sh` and the tests
 it runs; this file holds the judgement calls no check can make.
 
+## Naming
+
+- **Names and comments use `GLOSSARY.md` terms.** A word from a term's _Avoid_
+  list in an added or edited line is a finding, unless it means something other
+  than that term (for example, "up" for a process in **Running state**).
+
 ## Tests
 
 - **Tests assert behaviour a caller can observe**: the result, the error, the
